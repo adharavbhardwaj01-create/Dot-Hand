@@ -1,4 +1,5 @@
 <<<<<<< HEAD
+<<<<<<< HEAD
 # DOTHAND
 
 Control your computer with hand gestures through the webcam. Built on the DotShield look: black
@@ -102,3 +103,6 @@ hysteresis, smoothing) with synthetic hand landmarks, so they run without a came
 =======
 # Dot-Hand
 >>>>>>> 9485f6ada796b2bc895d22983792a76a3c675b50
+=======
+# Dot-Hand
+>>>>>>> 02fa1ebd04180a0484608a2d64731ba576f37f0f
