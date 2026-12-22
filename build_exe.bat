@@ -1,6 +1,6 @@
 @echo off
 REM Builds DOTHAND.exe into the dist folder. Run this from the project folder on Windows.
-REM Needs Python 3.10 or 3.11 installed (MediaPipe 0.10.14 has no wheels for newer versions).
+REM Needs Python 3.10 or 3.11 installed.
 
 setlocal
 cd /d "%~dp0"
