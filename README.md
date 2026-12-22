@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # DOTHAND
 
 Control your computer with hand gestures through the webcam. Built on the DotShield look: black
@@ -98,3 +99,6 @@ hysteresis, smoothing) with synthetic hand landmarks, so they run without a came
 - **Clicks misfire:** lower `PINCH_ON` (e.g. `0.2`), or raise `CLICK_COOLDOWN`.
 - **Scroll goes the wrong way:** set `SCROLL_INVERT = True`.
 - **`mediapipe` fails to install:** check your Python version (3.10 or 3.11).
+=======
+# Dot-Hand
+>>>>>>> 9485f6ada796b2bc895d22983792a76a3c675b50
