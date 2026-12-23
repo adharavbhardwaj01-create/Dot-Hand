@@ -10,6 +10,7 @@ Quit:  press Q in the preview window
 """
 
 import math
+import threading
 import time
 
 # =============================================================================
@@ -20,24 +21,26 @@ CAM_WIDTH, CAM_HEIGHT = 640, 360     # lower = less CPU
 ACTIVE_FPS = 30                      # loop rate while a hand is in view
 IDLE_FPS = 5                         # loop rate after IDLE_SEC with no hand
 IDLE_SEC = 3.0
+HAND_GRACE_SEC = 0.20                # ignore brief tracking dropouts instead of releasing
 MIRROR = True                        # flip the camera so movement feels natural
 
 # The centre of the camera frame (x0, x1, y0, y1 as fractions) mapped to the full screen.
 # A smaller box means less arm movement; a larger box means finer control.
 ACTIVE_BOX = (0.2, 0.8, 0.2, 0.8)
 
-# Cursor smoothing (One Euro filter, applied to the active-box coordinates 0..1).
+# Cursor smoothing (One Euro filter on the active-box coordinates 0..1).
 # Lower SMOOTH_MIN_CUTOFF = steadier but laggier. Higher SMOOTH_BETA = less lag on fast moves.
-SMOOTH_MIN_CUTOFF = 1.0
-SMOOTH_BETA = 0.5
+SMOOTH_MIN_CUTOFF = 1.5
+SMOOTH_BETA = 1.0
 
 # Pinch distances are relative to hand size, so they hold at any distance from the camera.
-PINCH_ON = 0.25                      # closer than this = pinched
-PINCH_OFF = 0.40                     # further than this = released (the gap stops flicker)
+PINCH_ON = 0.30                      # closer than this = pinched
+PINCH_OFF = 0.45                     # further than this = released (the gap stops flicker)
 HOLD_SEC = 0.30                      # pinch held longer than this = drag instead of click
 CLICK_COOLDOWN = 0.35                # seconds between clicks, so one pinch never fires twice
 
-# Scroll: two fingers up and down
+# Scroll: index and middle up, then move the hand up/down
+SCROLL_ENTER_SEC = 0.15              # pose must be held this long before scrolling starts
 SCROLL_DEADZONE = 0.015              # hand movement (fraction of frame height) ignored
 SCROLL_GAIN = 12.0                   # scroll units per unit of movement
 SCROLL_INVERT = False                # True = hand up scrolls down
@@ -48,6 +51,14 @@ FIST_COOLDOWN = 1.0                  # seconds between toggles
 # MediaPipe
 DETECT_CONFIDENCE = 0.6
 TRACK_CONFIDENCE = 0.5
+
+# Cursor feel: the on-screen cursor is driven at CURSOR_HZ, independent of the camera rate.
+CURSOR_HZ = 120
+FOLLOW_SLOW = 14.0                   # settle rate for small corrections (lower = steadier)
+FOLLOW_FAST = 45.0                   # catch-up rate for big moves (higher = snappier)
+SNAP_PX = 150                        # move distance at which the fast rate is reached
+CURSOR_DEADZONE_PX = 1.0             # sub-pixel hand noise is ignored when still
+
 
 # =============================================================================
 # Smoothing
@@ -144,6 +155,7 @@ class Controller:
         self.last_fist_t = -1e9
         self.fist_prev = False
         self.paused = False
+        self.scroll_since = None
         self.scroll_y = None
         self.scroll_acc = 0.0
         self.gesture = 'CURSOR'
@@ -153,13 +165,17 @@ class Controller:
             self.m.drag_end()
             self.dragging = False
 
+    def _leave_scroll(self):
+        self.scroll_since = None
+        self.scroll_y = None
+        self.scroll_acc = 0.0
+
     def release_all(self):
         """Never leave a button held down when the hand disappears or the app quits."""
         self._end_drag()
         self.index.on = False
         self.middle.on = False
-        self.scroll_y = None
-        self.scroll_acc = 0.0
+        self._leave_scroll()
 
     def step(self, lm, now):
         """
@@ -182,40 +198,18 @@ class Controller:
         point = (lm[8].x, lm[8].y)
 
         if self.paused or fist:
-            self._end_drag()
-            self.index.on = False
-            self.middle.on = False
-            self.scroll_y = None
+            self.release_all()
             self.gesture = 'PAUSED' if self.paused else 'FIST'
             return point, False, self.gesture
 
+        # 1. Pinch events first. A release must never be swallowed by another gesture.
         index_press, index_release = self.index.update(pinch_ratio(lm, 4, 8))
         middle_press, _ = self.middle.update(pinch_ratio(lm, 4, 12))
 
-        # Right click: thumb + middle pinch. Index pinch takes priority.
         if middle_press and not self.index.on and now - self.last_right >= CLICK_COOLDOWN:
             self.m.right_click()
             self.last_right = now
 
-        # Scroll: index and middle up, ring and pinky down. The cursor holds still while scrolling.
-        scrolling = pose['index'] and pose['middle'] and not pose['ring'] and not pose['pinky']
-        if scrolling and not self.index.on and not self.middle.on:
-            ys = (lm[8].y + lm[12].y) / 2.0
-            if self.scroll_y is not None:
-                self.scroll_acc += ys - self.scroll_y
-                if abs(self.scroll_acc) > SCROLL_DEADZONE:
-                    sign = 1 if SCROLL_INVERT else -1      # hand up (y falls) = scroll up
-                    n = int(round(sign * self.scroll_acc * SCROLL_GAIN))
-                    if n != 0:
-                        self.m.scroll(n)
-                        self.scroll_acc = 0.0
-            self.scroll_y = ys
-            self.gesture = 'SCROLL'
-            return point, False, self.gesture
-        self.scroll_y = None
-        self.scroll_acc = 0.0
-
-        # Left click, quick pinch or pinch-and-hold drag.
         if index_press:
             self.press_t = now
         if self.index.on and not self.dragging and now - self.press_t >= HOLD_SEC:
@@ -228,18 +222,68 @@ class Controller:
                 self.m.left_click()
                 self.last_click = now
 
-        if self.dragging:
-            self.gesture = 'DRAG'
-        elif self.index.on:
-            self.gesture = 'PINCH'
-        elif self.middle.on:
-            self.gesture = 'RIGHT CLICK'
-        else:
-            self.gesture = 'CURSOR'
+        if self.index.on or self.middle.on:
+            self._leave_scroll()
+            if self.dragging:
+                self.gesture = 'DRAG'
+            elif self.index.on:
+                self.gesture = 'PINCH'
+            else:
+                self.gesture = 'RIGHT CLICK'
+            # The cursor freezes during a quick pinch so the click lands where you aimed.
+            return point, (self.dragging or not self.index.on), self.gesture
 
-        # Freeze the cursor during a quick pinch so the click lands where you aimed.
-        move = self.dragging or not self.index.on
-        return point, move, self.gesture
+        # 2. Scroll: index and middle up, ring and pinky down. Held briefly before it starts,
+        #    so ordinary pointing never freezes the cursor by accident.
+        scroll_pose = pose['index'] and pose['middle'] and not pose['ring'] and not pose['pinky']
+        if scroll_pose:
+            if self.scroll_since is None:
+                self.scroll_since = now
+            if self.scroll_y is None and now - self.scroll_since >= SCROLL_ENTER_SEC:
+                self.scroll_y = (lm[8].y + lm[12].y) / 2.0
+            if self.scroll_y is not None:
+                ys = (lm[8].y + lm[12].y) / 2.0
+                self.scroll_acc += ys - self.scroll_y
+                self.scroll_y = ys
+                if abs(self.scroll_acc) > SCROLL_DEADZONE:
+                    sign = 1 if SCROLL_INVERT else -1      # hand up (y falls) = scroll up
+                    n = int(round(sign * self.scroll_acc * SCROLL_GAIN))
+                    if n != 0:
+                        self.m.scroll(n)
+                        self.scroll_acc = 0.0
+                self.gesture = 'SCROLL'
+                return point, False, self.gesture
+        else:
+            self._leave_scroll()
+
+        # 3. Pointing: the cursor follows the index tip.
+        self.gesture = 'CURSOR'
+        return point, True, self.gesture
+
+
+def _windows_cursor_setter():
+    """SetCursorPos is far cheaper than pyautogui's move on Windows. None on other systems."""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+    except (ImportError, AttributeError):
+        return None
+    return lambda x, y: user32.SetCursorPos(int(x), int(y))
+
+
+_set_cursor_pos = _windows_cursor_setter()
+
+
+def _enable_fine_timer(on):
+    """Windows' default timer tick is about 15 ms, which makes sleeps stutter. Ask for 1 ms."""
+    try:
+        import ctypes
+        if on:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+        else:
+            ctypes.windll.winmm.timeEndPeriod(1)
+    except (ImportError, AttributeError):
+        pass
 
 
 class Mouse:
@@ -249,7 +293,10 @@ class Mouse:
         self.pag = pag
 
     def move(self, x, y):
-        self.pag.moveTo(x, y, duration=0)
+        if _set_cursor_pos is not None:
+            _set_cursor_pos(x, y)
+        else:
+            self.pag.moveTo(x, y, duration=0)
 
     def left_click(self):
         self.pag.click(button='left')
@@ -273,6 +320,109 @@ def box_coords(x, y):
     nx = min(max((x - x0) / (x1 - x0), 0.0), 1.0)
     ny = min(max((y - y0) / (y1 - y0), 0.0), 1.0)
     return nx, ny
+
+
+class CursorFollower:
+    """
+    Moves the cursor toward the hand's target at a steady rate.
+    Small corrections settle slowly (steady, no jitter); big moves catch up quickly (responsive).
+    Pure maths, so it can be tested without a screen.
+    """
+
+    def __init__(self, x, y):
+        self.x, self.y = float(x), float(y)
+        self.tx, self.ty = self.x, self.y
+        self.active = True
+
+    def set_target(self, tx, ty):
+        self.tx, self.ty = float(tx), float(ty)
+
+    def update(self, dt):
+        """Advance by dt seconds. Returns the new integer position if it changed, else None."""
+        if not self.active:
+            return None
+        dx, dy = self.tx - self.x, self.ty - self.y
+        dist = math.hypot(dx, dy)
+        if dist < CURSOR_DEADZONE_PX:
+            return None
+        rate = FOLLOW_SLOW + (FOLLOW_FAST - FOLLOW_SLOW) * min(1.0, dist / SNAP_PX)
+        a = 1.0 - math.exp(-rate * dt)
+        old = (round(self.x), round(self.y))
+        self.x += dx * a
+        self.y += dy * a
+        new = (round(self.x), round(self.y))
+        return new if new != old else None
+
+
+# =============================================================================
+# Camera: reads on a background thread and keeps only the newest frame,
+# so lag does not build up in the driver's frame queue.
+# =============================================================================
+class Camera:
+    def __init__(self, cv2, index, width, height):
+        self.cap = cv2.VideoCapture(index)
+        if not self.cap.isOpened():
+            raise SystemExit('DOTHAND: no camera found. Check CAMERA_INDEX and that no other app is using the webcam.')
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self._frame = None
+        self._lock = threading.Lock()
+        self._misses = 0
+        self._running = True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while self._running:
+            ok, frame = self.cap.read()
+            if not ok:
+                self._misses += 1
+                time.sleep(0.01)
+                continue
+            self._misses = 0
+            with self._lock:
+                self._frame = frame
+
+    def read(self):
+        """The newest frame not yet used, or None if there is none."""
+        with self._lock:
+            frame, self._frame = self._frame, None
+        return frame
+
+    @property
+    def failed(self):
+        return self._misses > 200          # about two seconds with no frames
+
+    def close(self):
+        self._running = False
+        self._thread.join(timeout=1)
+        self.cap.release()
+
+
+class CursorThread(threading.Thread):
+    """Drives the cursor at CURSOR_HZ, so motion stays smooth while the camera runs at ~30 fps."""
+
+    def __init__(self, follower, mouse):
+        super().__init__(daemon=True)
+        self.follower = follower
+        self.mouse = mouse
+        self._running = True
+
+    def run(self):
+        period = 1.0 / CURSOR_HZ
+        last = time.monotonic()
+        while self._running:
+            now = time.monotonic()
+            pos = self.follower.update(now - last)
+            last = now
+            if pos is not None:
+                self.mouse.move(*pos)
+            time.sleep(period)
+
+    def stop(self):
+        self._running = False
+        self.join(timeout=1)
 
 
 # =============================================================================
@@ -317,7 +467,7 @@ RED_STATES = {'PINCH', 'DRAG', 'RIGHT CLICK', 'PAUSED'}   # red only for live st
 
 
 def dot_text(cv2, img, text, x, y, pitch, color):
-    """Draw text as a 5x7 dot matrix. Returns nothing; draws onto img."""
+    """Draw text as a 5x7 dot matrix onto img."""
     for n, ch in enumerate(text.upper()):
         rows = FONT.get(ch, BLANK)
         for r, row in enumerate(rows):
@@ -332,7 +482,6 @@ def render_preview(cv2, np, frame, lm, gesture, fps, mode):
     h, w = frame.shape[:2]
     img = (frame.astype(np.float32) * 0.35).astype(np.uint8)   # dim the camera feed
 
-    # Active box as a dotted outline
     x0, x1, y0, y1 = ACTIVE_BOX
     bx0, bx1, by0, by1 = int(x0 * w), int(x1 * w), int(y0 * h), int(y1 * h)
     for x in range(bx0, bx1, 8):
@@ -371,13 +520,8 @@ def main():
     pyautogui.FAILSAFE = False
     sw, sh = pyautogui.size()
 
-    cap = cv2.VideoCapture(CAMERA_INDEX)
-    if not cap.isOpened():
-        raise SystemExit('DOTHAND: no camera found. Check CAMERA_INDEX and that no other app is using the webcam.')
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAM_WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAM_HEIGHT)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)          # always the newest frame: lower latency
-
+    _enable_fine_timer(True)
+    cam = Camera(cv2, CAMERA_INDEX, CAM_WIDTH, CAM_HEIGHT)
     hands = mp.solutions.hands.Hands(
         static_image_mode=False,
         max_num_hands=1,
@@ -387,34 +531,56 @@ def main():
     )
 
     ctrl = Controller(Mouse(pyautogui))
+    start_x, start_y = pyautogui.position()
+    follower = CursorFollower(start_x, start_y)     # starts where the cursor already is: no jump
+    cursor = CursorThread(follower, ctrl.m)
+    cursor.start()
     fx, fy = OneEuro(), OneEuro()
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
 
     fps = 0.0
     last = time.monotonic()
     last_hand = last
+    missing_since = None
+    lm = None
+    gesture = 'CURSOR'
     try:
         while True:
             t0 = time.monotonic()
-            ok, frame = cap.read()
-            if not ok:
+            if cam.failed:
                 raise SystemExit('DOTHAND: the camera stopped sending frames.')
+
+            frame = cam.read()
+            if frame is None:                    # no new frame yet
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
+                time.sleep(0.002)
+                continue
             if MIRROR:
                 frame = cv2.flip(frame, 1)
 
             res = hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            lm = res.multi_hand_landmarks[0].landmark if res.multi_hand_landmarks else None
-            if lm is not None:
-                last_hand = t0
+            found = res.multi_hand_landmarks[0].landmark if res.multi_hand_landmarks else None
 
-            point, move, gesture = ctrl.step(lm, t0)
-            if lm is None:
-                fx, fy = OneEuro(), OneEuro()        # fresh filter for the next hand
-            else:
+            if found is not None:
+                lm = found
+                last_hand = t0
+                missing_since = None
+                point, move, gesture = ctrl.step(lm, t0)
                 nx, ny = box_coords(*point)
-                sx, sy = fx(nx, t0), fy(ny, t0)      # filter every frame, move only when allowed
-                if move:
-                    ctrl.m.move(int(sx * (sw - 1)), int(sy * (sh - 1)))
+                sx, sy = fx(nx, t0), fy(ny, t0)  # filter every frame
+                follower.set_target(sx * (sw - 1), sy * (sh - 1))
+                follower.active = move           # the cursor pauses during pinches and scrolls
+            else:
+                lm = None
+                if missing_since is None:
+                    missing_since = t0
+                if t0 - missing_since >= HAND_GRACE_SEC:
+                    ctrl.step(None, t0)          # hand really gone: release everything
+                    gesture = ctrl.gesture
+                    follower.active = False      # cursor stays where it was
+                    fx, fy = OneEuro(), OneEuro()
+                # within the grace period, keep the current state instead of dropping a drag
 
             now = time.monotonic()
             fps = 0.9 * fps + 0.1 / max(now - last, 1e-3)
@@ -434,9 +600,11 @@ def main():
         pass
     finally:
         ctrl.release_all()
+        cursor.stop()
         hands.close()
-        cap.release()
+        cam.close()
         cv2.destroyAllWindows()
+        _enable_fine_timer(False)
 
 
 if __name__ == '__main__':

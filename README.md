@@ -1,12 +1,10 @@
-<<<<<<< HEAD
-<<<<<<< HEAD
 # DOTHAND
 
 Control your computer with hand gestures through the webcam. Built on the DotShield look: black
 ground, white dots, one red signal for live state. Frames stay in memory and are never saved.
 
 ## Requirements
-- Python 3.10 or 3.11 (MediaPipe 0.10.14 ships wheels for these versions)
+- Python 3.10 or 3.11 (MediaPipe 0.10.21 ships wheels for these versions)
 - A webcam
 - Windows, macOS, or Linux with a desktop session
 
@@ -74,6 +72,9 @@ All settings are in the **CONFIG** block at the top of `dothand.py`:
 - `HOLD_SEC`: how long a pinch must last before it becomes a drag.
 - `CLICK_COOLDOWN`: minimum gap between clicks.
 - `SCROLL_GAIN` / `SCROLL_DEADZONE` / `SCROLL_INVERT`: scroll speed, the dead zone, and direction.
+- `FOLLOW_SLOW` / `FOLLOW_FAST` / `SNAP_PX`: how the cursor settles. Lower `FOLLOW_SLOW` for a steadier
+  resting cursor. Raise `FOLLOW_FAST` for quicker big moves.
+- `CURSOR_DEADZONE_PX`: ignores tiny hand tremor. Raise it if the cursor creeps when you're still.
 - `MIRROR`: flip the camera so movement feels natural.
 - `CAMERA_INDEX`: pick a different camera if you have more than one.
 - `ACTIVE_FPS` / `IDLE_FPS` / `IDLE_SEC`: loop rates. Lower them to save CPU.
@@ -100,9 +101,3 @@ hysteresis, smoothing) with synthetic hand landmarks, so they run without a came
 - **Clicks misfire:** lower `PINCH_ON` (e.g. `0.2`), or raise `CLICK_COOLDOWN`.
 - **Scroll goes the wrong way:** set `SCROLL_INVERT = True`.
 - **`mediapipe` fails to install:** check your Python version (3.10 or 3.11).
-=======
-# Dot-Hand
->>>>>>> 9485f6ada796b2bc895d22983792a76a3c675b50
-=======
-# Dot-Hand
->>>>>>> 02fa1ebd04180a0484608a2d64731ba576f37f0f
