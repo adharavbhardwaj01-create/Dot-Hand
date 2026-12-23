@@ -45,7 +45,8 @@ SCROLL_DEADZONE = 0.015              # hand movement (fraction of frame height) 
 SCROLL_GAIN = 12.0                   # scroll units per unit of movement
 SCROLL_INVERT = False                # True = hand up scrolls down
 
-# Closed fist = pause / resume
+# Closed fist = pause / resume. Hold it deliberately; a quick curl does nothing.
+FIST_HOLD_SEC = 0.6                  # fist must be held this long to toggle pause
 FIST_COOLDOWN = 1.0                  # seconds between toggles
 
 # MediaPipe
@@ -153,7 +154,8 @@ class Controller:
         self.last_click = -1e9
         self.last_right = -1e9
         self.last_fist_t = -1e9
-        self.fist_prev = False
+        self.fist_since = None
+        self.fist_done = False
         self.paused = False
         self.scroll_since = None
         self.scroll_y = None
@@ -171,11 +173,26 @@ class Controller:
         self.scroll_acc = 0.0
 
     def release_all(self):
-        """Never leave a button held down when the hand disappears or the app quits."""
+        """Never leave a button held down when the hand disappears, pauses, or the app quits."""
         self._end_drag()
         self.index.on = False
         self.middle.on = False
         self._leave_scroll()
+
+    def _update_fist(self, fist, now):
+        """A fist toggles pause only after it has been held for FIST_HOLD_SEC."""
+        if not fist:
+            self.fist_since = None
+            self.fist_done = False
+            return
+        if self.fist_since is None:
+            self.fist_since = now
+        if (not self.fist_done
+                and now - self.fist_since >= FIST_HOLD_SEC
+                and now - self.last_fist_t >= FIST_COOLDOWN):
+            self.paused = not self.paused
+            self.last_fist_t = now
+            self.fist_done = True
 
     def step(self, lm, now):
         """
@@ -185,31 +202,32 @@ class Controller:
         """
         if lm is None:
             self.release_all()
+            self.fist_since = None
+            self.fist_done = False
             self.gesture = 'NO HAND'
             return None, False, self.gesture
 
         pose = read_pose(lm)
-        fist = not any(pose.values())
-        if fist and not self.fist_prev and now - self.last_fist_t >= FIST_COOLDOWN:
-            self.last_fist_t = now
-            self.paused = not self.paused
-        self.fist_prev = fist
-
         point = (lm[8].x, lm[8].y)
 
-        if self.paused or fist:
-            self.release_all()
-            self.gesture = 'PAUSED' if self.paused else 'FIST'
-            return point, False, self.gesture
-
-        # 1. Pinch events first. A release must never be swallowed by another gesture.
+        # 1. Pinch states. A pinch is never a fist, even when the other fingers are curled.
         index_press, index_release = self.index.update(pinch_ratio(lm, 4, 8))
         middle_press, _ = self.middle.update(pinch_ratio(lm, 4, 12))
+        pinching = self.index.on or self.middle.on
 
+        # 2. Fist: all fingers curled and not pinching, held long enough, toggles pause.
+        fist = not pinching and not any(pose.values())
+        self._update_fist(fist, now)
+
+        if self.paused:
+            self.release_all()
+            self.gesture = 'PAUSED'
+            return point, False, self.gesture
+
+        # 3. Click events run before anything else, so a release is never lost.
         if middle_press and not self.index.on and now - self.last_right >= CLICK_COOLDOWN:
             self.m.right_click()
             self.last_right = now
-
         if index_press:
             self.press_t = now
         if self.index.on and not self.dragging and now - self.press_t >= HOLD_SEC:
@@ -222,18 +240,24 @@ class Controller:
                 self.m.left_click()
                 self.last_click = now
 
-        if self.index.on or self.middle.on:
+        if pinching:
             self._leave_scroll()
             if self.dragging:
                 self.gesture = 'DRAG'
             elif self.index.on:
-                self.gesture = 'PINCH'
+                self.gesture = 'LEFT CLICK'
             else:
                 self.gesture = 'RIGHT CLICK'
             # The cursor freezes during a quick pinch so the click lands where you aimed.
             return point, (self.dragging or not self.index.on), self.gesture
 
-        # 2. Scroll: index and middle up, ring and pinky down. Held briefly before it starts,
+        if fist:
+            # Holding a fist freezes the cursor while the pause timer runs.
+            self._leave_scroll()
+            self.gesture = 'FIST'
+            return point, False, self.gesture
+
+        # 4. Scroll: index and middle up, ring and pinky down. Held briefly before it starts,
         #    so ordinary pointing never freezes the cursor by accident.
         scroll_pose = pose['index'] and pose['middle'] and not pose['ring'] and not pose['pinky']
         if scroll_pose:
@@ -256,34 +280,9 @@ class Controller:
         else:
             self._leave_scroll()
 
-        # 3. Pointing: the cursor follows the index tip.
+        # 5. Pointing: the cursor follows the index tip.
         self.gesture = 'CURSOR'
         return point, True, self.gesture
-
-
-def _windows_cursor_setter():
-    """SetCursorPos is far cheaper than pyautogui's move on Windows. None on other systems."""
-    try:
-        import ctypes
-        user32 = ctypes.windll.user32
-    except (ImportError, AttributeError):
-        return None
-    return lambda x, y: user32.SetCursorPos(int(x), int(y))
-
-
-_set_cursor_pos = _windows_cursor_setter()
-
-
-def _enable_fine_timer(on):
-    """Windows' default timer tick is about 15 ms, which makes sleeps stutter. Ask for 1 ms."""
-    try:
-        import ctypes
-        if on:
-            ctypes.windll.winmm.timeBeginPeriod(1)
-        else:
-            ctypes.windll.winmm.timeEndPeriod(1)
-    except (ImportError, AttributeError):
-        pass
 
 
 class Mouse:
@@ -463,7 +462,7 @@ WINDOW = 'DOTHAND'
 WHITE_BGR = (255, 255, 255)
 RED_BGR = (33, 25, 215)          # #d71921 in BGR
 DIM_BGR = (115, 115, 115)
-RED_STATES = {'PINCH', 'DRAG', 'RIGHT CLICK', 'PAUSED'}   # red only for live state
+RED_STATES = {'LEFT CLICK', 'DRAG', 'RIGHT CLICK', 'PAUSED'}   # red only for live state
 
 
 def dot_text(cv2, img, text, x, y, pitch, color):
@@ -494,7 +493,7 @@ def render_preview(cv2, np, frame, lm, gesture, fps, mode):
     if lm is not None:
         for p in lm:
             cv2.circle(img, (int(p.x * w), int(p.y * h)), 2, WHITE_BGR, -1)
-        tip = {'PINCH': 8, 'DRAG': 8, 'RIGHT CLICK': 12}.get(gesture)
+        tip = {'LEFT CLICK': 8, 'DRAG': 8, 'RIGHT CLICK': 12}.get(gesture)
         if tip is not None:
             cv2.circle(img, (int(lm[tip].x * w), int(lm[tip].y * h)), 5, RED_BGR, -1)
 

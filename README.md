@@ -57,7 +57,7 @@ A preview window opens. Press **Q** in it to quit.
 | Pinch and hold | Drag; release to drop |
 | Pinch thumb + middle finger | Right click |
 | Index and middle up, move hand up/down | Scroll |
-| Closed fist | Pause / resume |
+| Hold a closed fist for about half a second | Pause / resume (the cursor stops while paused) |
 
 The cursor freezes while you pinch so the click lands where you aimed. It moves again while dragging.
 

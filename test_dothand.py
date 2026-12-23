@@ -99,7 +99,7 @@ class ClickTests(unittest.TestCase):
     def test_cursor_freezes_during_quick_pinch(self):
         _, move, g = self.c.step(hand(index=True, pinch='index'), 0.0)
         self.assertFalse(move)
-        self.assertEqual(g, 'PINCH')
+        self.assertEqual(g, 'LEFT CLICK')
         _, move, _ = self.c.step(hand(index=True), 0.1)
         self.assertTrue(move)
 
@@ -163,26 +163,64 @@ class FistTests(unittest.TestCase):
         self.m = FakeMouse()
         self.c = d.Controller(self.m)
 
-    def test_fist_toggles_pause_with_cooldown(self):
-        open_hand = hand(index=True)
-        fist = hand()
-        self.c.step(open_hand, 0.0)
-        _, _, g = self.c.step(fist, 0.1)
+    def test_fist_pauses_only_when_held(self):
+        self.c.step(hand(index=True), 0.0)
+        _, _, g = self.c.step(hand(), 0.1)        # fist starts, not held yet
+        self.assertFalse(self.c.paused)
+        self.assertEqual(g, 'FIST')
+        self.c.step(hand(), 0.8)                  # held 0.7 s
         self.assertTrue(self.c.paused)
-        self.assertEqual(g, 'PAUSED')
-        self.c.step(open_hand, 0.2)
-        self.c.step(fist, 0.3)                 # inside cooldown: still paused
+        self.assertEqual(self.c.gesture, 'PAUSED')
+
+    def test_quick_fist_does_nothing(self):
+        self.c.step(hand(index=True), 0.0)
+        self.c.step(hand(), 0.1)
+        self.c.step(hand(index=True), 0.2)        # opened again before the hold time
+        self.assertFalse(self.c.paused)
+
+    def test_one_hold_toggles_once(self):
+        self.c.step(hand(index=True), 0.0)
+        self.c.step(hand(), 0.1)
+        self.c.step(hand(), 0.8)                  # paused
+        self.c.step(hand(), 1.2)                  # still held: no second toggle
         self.assertTrue(self.c.paused)
-        self.c.step(open_hand, 1.5)
-        self.c.step(fist, 1.6)                 # after cooldown: resumes
+
+    def test_second_hold_resumes(self):
+        self.c.step(hand(index=True), 0.0)
+        self.c.step(hand(), 0.1)
+        self.c.step(hand(), 0.8)                  # paused
+        self.c.step(hand(index=True), 1.1)        # open
+        self.c.step(hand(), 1.2)
+        self.c.step(hand(), 1.9)                  # held again
         self.assertFalse(self.c.paused)
 
     def test_paused_ignores_pinch(self):
         self.c.step(hand(index=True), 0.0)
-        self.c.step(hand(), 0.1)                       # pause
-        self.c.step(hand(index=True, pinch='index'), 0.2)
-        self.c.step(hand(index=True), 0.3)
+        self.c.step(hand(), 0.1)
+        self.c.step(hand(), 0.8)                  # paused
+        self.c.step(hand(pinch='index'), 1.0)
+        self.c.step(hand(index=True), 1.1)
         self.assertEqual(self.m.calls, [])
+
+
+class PinchPoseTests(unittest.TestCase):
+    def test_pinch_with_curled_fingers_is_not_a_fist(self):
+        # Regression: a thumb-index pinch often has the other fingers curled, which used to pause.
+        m = FakeMouse()
+        c = d.Controller(m)
+        for i in range(30):                        # one second of holding the pinch
+            c.step(hand(pinch='index'), i * 0.03)
+        self.assertFalse(c.paused)
+        self.assertIn(c.gesture, ('LEFT CLICK', 'DRAG'))   # held long enough becomes a drag
+
+    def test_left_click_with_curled_fingers(self):
+        # Regression: the click was lost because the fist check ran first.
+        m = FakeMouse()
+        c = d.Controller(m)
+        c.step(hand(pinch='index'), 0.0)
+        c.step(hand(), 0.1)                        # release with curled fingers
+        self.assertEqual(m.calls, ['left'])
+        self.assertFalse(c.paused)
 
 
 class SmoothingTests(unittest.TestCase):
