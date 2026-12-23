@@ -26,7 +26,10 @@ MIRROR = True                        # flip the camera so movement feels natural
 
 # The centre of the camera frame (x0, x1, y0, y1 as fractions) mapped to the full screen.
 # A smaller box means less arm movement; a larger box means finer control.
-ACTIVE_BOX = (0.2, 0.8, 0.2, 0.8)
+ACTIVE_BOX = (0.10, 0.90, 0.10, 0.90)
+# Where your fingertip should be for the cursor to follow. If the cursor sticks at an edge, the
+# hand has left this box; the preview shows OUT OF RANGE. Widen it or move the hand back in.
+PREVIEW_SCALE = 2                    # the preview window is shown this many times bigger
 
 # Cursor smoothing (One Euro filter on the active-box coordinates 0..1).
 # Lower SMOOTH_MIN_CUTOFF = steadier but laggier. Higher SMOOTH_BETA = less lag on fast moves.
@@ -497,6 +500,13 @@ def render_preview(cv2, np, frame, lm, gesture, fps, mode):
         if tip is not None:
             cv2.circle(img, (int(lm[tip].x * w), int(lm[tip].y * h)), 5, RED_BGR, -1)
 
+    if lm is not None:
+        ix, iy = lm[8].x, lm[8].y
+        inside = x0 <= ix <= x1 and y0 <= iy <= y1
+        if not inside:
+            label = 'OUT OF RANGE'
+            dot_text(cv2, img, label, w - len(label) * 24 - 14, 14, 3, DIM_BGR)
+
     dot_text(cv2, img, 'DOTHAND', 14, 14, 4, WHITE_BGR)
     dot_text(cv2, img, gesture, 14, h - 60, 4,
              RED_BGR if gesture in RED_STATES else WHITE_BGR)
@@ -536,6 +546,7 @@ def main():
     cursor.start()
     fx, fy = OneEuro(), OneEuro()
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW, CAM_WIDTH * PREVIEW_SCALE, CAM_HEIGHT * PREVIEW_SCALE)
 
     fps = 0.0
     last = time.monotonic()
@@ -586,7 +597,11 @@ def main():
             last = now
             mode = 'ACTIVE' if t0 - last_hand < IDLE_SEC else 'IDLE'
 
-            cv2.imshow(WINDOW, render_preview(cv2, np, frame, lm, gesture, fps, mode))
+            preview = render_preview(cv2, np, frame, lm, gesture, fps, mode)
+            if PREVIEW_SCALE != 1:
+                preview = cv2.resize(preview, None, fx=PREVIEW_SCALE, fy=PREVIEW_SCALE,
+                                     interpolation=cv2.INTER_NEAREST)   # nearest keeps the dots crisp
+            cv2.imshow(WINDOW, preview)
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 break
 

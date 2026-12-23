@@ -65,7 +65,8 @@ The cursor freezes while you pinch so the click lands where you aimed. It moves 
 
 All settings are in the **CONFIG** block at the top of `dothand.py`:
 
-- `ACTIVE_BOX`: the part of the camera frame that maps to the full screen. Shrink it to move less.
+- `ACTIVE_BOX`: the part of the camera frame that maps to the full screen. Widen it if you have to raise your hand high; shrink it for finer control. The preview shows OUT OF RANGE when your fingertip is outside it.
+- `PREVIEW_SCALE`: how much bigger the preview window is shown.
 - `SMOOTH_MIN_CUTOFF` / `SMOOTH_BETA`: cursor smoothing. Raise `SMOOTH_MIN_CUTOFF` to follow faster, lower it to steady a jittery cursor.
 - `PINCH_ON` / `PINCH_OFF`: how close the fingers must be to pinch, and how far apart to release.
   Raise `PINCH_ON` if clicks trigger by accident; lower it if pinches are missed.
