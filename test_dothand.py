@@ -26,6 +26,16 @@ def hand(index=False, middle=False, ring=False, pinky=False,
     return lm
 
 
+def fist():
+    """All fingers curled, thumb away: a closed fist."""
+    return hand()
+
+
+def pinch_index(curled=True):
+    """Thumb touching index. The other fingers are curled, as in a real pinch."""
+    return hand(pinch='index')
+
+
 class FakeMouse:
     def __init__(self):
         self.calls = []
@@ -41,11 +51,11 @@ class FakeMouse:
 class PinchTests(unittest.TestCase):
     def test_hysteresis_stops_flicker(self):
         p = d.Pinch()
-        self.assertEqual(p.update(d.PINCH_ON + 0.05), (False, False))   # open, above ON
-        self.assertEqual(p.update(d.PINCH_ON - 0.05), (True, False))    # closes below ON
+        self.assertEqual(p.update(d.PINCH_ON + 0.05), (False, False))
+        self.assertEqual(p.update(d.PINCH_ON - 0.05), (True, False))
         self.assertEqual(p.update(d.PINCH_ON + 0.05), (False, False))   # between ON and OFF: stays closed
         self.assertTrue(p.on)
-        self.assertEqual(p.update(d.PINCH_OFF + 0.05), (False, True))   # opens above OFF
+        self.assertEqual(p.update(d.PINCH_OFF + 0.05), (False, True))
 
 
 class ClickTests(unittest.TestCase):
@@ -53,78 +63,114 @@ class ClickTests(unittest.TestCase):
         self.m = FakeMouse()
         self.c = d.Controller(self.m)
 
-    def test_quick_pinch_clicks_once(self):
-        self.c.step(hand(index=True, pinch='index'), 0.0)
+    def test_quick_pinch_is_a_left_click(self):
+        self.c.step(pinch_index(), 0.0)
         self.c.step(hand(index=True), 0.1)
         self.assertEqual(self.m.calls, ['left'])
 
     def test_click_fires_even_with_middle_finger_up(self):
-        # Regression: a release with the middle finger up used to be swallowed by the scroll check.
         self.c.step(hand(index=True, middle=True, pinch='index'), 0.0)
         self.c.step(hand(index=True, middle=True), 0.1)
         self.assertEqual(self.m.calls, ['left'])
 
-    def test_cooldown_blocks_double_click(self):
-        self.c.step(hand(index=True, pinch='index'), 0.0)
-        self.c.step(hand(index=True), 0.1)               # click 1
-        self.c.step(hand(index=True, pinch='index'), 0.2)
-        self.c.step(hand(index=True), 0.25)              # inside cooldown: suppressed
-        self.assertEqual(self.m.calls, ['left'])
-        self.c.step(hand(index=True, pinch='index'), 0.6)
-        self.c.step(hand(index=True), 0.7)               # after cooldown: fires
+    def test_two_quick_pinches_give_a_double_click(self):
+        # Two clicks close together: the system counts them as a double-click.
+        self.c.step(pinch_index(), 0.0)
+        self.c.step(hand(index=True), 0.1)
+        self.c.step(pinch_index(), 0.4)
+        self.c.step(hand(index=True), 0.5)
         self.assertEqual(self.m.calls, ['left', 'left'])
 
-    def test_hold_becomes_drag_and_drops_on_release(self):
-        self.c.step(hand(index=True, pinch='index'), 0.0)
-        self.c.step(hand(index=True, pinch='index'), 0.2)     # not held long enough yet
-        self.assertEqual(self.m.calls, [])
-        _, _, g = self.c.step(hand(index=True, pinch='index'), 0.35)
-        self.assertEqual(self.m.calls, ['down'])
-        self.assertEqual(g, 'DRAG')
-        self.c.step(hand(index=True), 0.5)
-        self.assertEqual(self.m.calls, ['down', 'up'])        # drop, no click
+    def test_pinch_bounce_does_not_click_twice(self):
+        self.c.step(pinch_index(), 0.0)
+        self.c.step(hand(index=True), 0.05)     # click
+        self.c.step(pinch_index(), 0.08)
+        self.c.step(hand(index=True), 0.10)     # inside cooldown: suppressed
+        self.assertEqual(self.m.calls, ['left'])
 
-    def test_drag_releases_even_with_middle_finger_up(self):
-        # Regression: a stuck mouse button happened when the release was swallowed by scroll.
-        self.c.step(hand(index=True, middle=True, pinch='index'), 0.0)
-        self.c.step(hand(index=True, middle=True, pinch='index'), 0.4)
-        self.c.step(hand(index=True, middle=True), 0.5)
-        self.assertEqual(self.m.calls, ['down', 'up'])
+    def test_holding_a_pinch_does_nothing(self):
+        self.c.step(pinch_index(), 0.0)
+        for t in (0.2, 0.5, 0.9, 1.2):
+            self.c.step(pinch_index(), t)
+        self.c.step(hand(index=True), 1.3)      # released after a long hold
+        self.assertEqual(self.m.calls, [])
 
     def test_right_click_on_middle_pinch(self):
         self.c.step(hand(middle=True, pinch='middle'), 0.0)
         self.c.step(hand(middle=True), 0.1)
         self.assertEqual(self.m.calls, ['right'])
 
-    def test_cursor_freezes_during_quick_pinch(self):
-        _, move, g = self.c.step(hand(index=True, pinch='index'), 0.0)
-        self.assertFalse(move)
+    def test_cursor_slows_but_does_not_stop_during_pinch(self):
+        _, gain, g = self.c.step(pinch_index(), 0.0)
         self.assertEqual(g, 'LEFT CLICK')
-        _, move, _ = self.c.step(hand(index=True), 0.1)
-        self.assertTrue(move)
+        self.assertEqual(gain, d.PINCH_CURSOR_GAIN)
+        self.assertGreater(gain, 0)
+        _, gain, _ = self.c.step(hand(index=True), 0.1)
+        self.assertEqual(gain, 1.0)
 
-    def test_losing_hand_releases_a_held_drag(self):
-        self.c.step(hand(index=True, pinch='index'), 0.0)
-        self.c.step(hand(index=True, pinch='index'), 0.4)     # dragging
-        self.c.step(None, 0.5)                                # hand really gone
+
+class DragTests(unittest.TestCase):
+    def setUp(self):
+        self.m = FakeMouse()
+        self.c = d.Controller(self.m)
+
+    def test_holding_a_fist_drags(self):
+        self.c.step(fist(), 0.0)
+        self.assertEqual(self.m.calls, [])               # not held long enough yet
+        _, _, g = self.c.step(fist(), 0.2)
+        self.assertEqual(self.m.calls, ['down'])
+        self.assertEqual(g, 'DRAG')
+        self.c.step(hand(index=True), 0.5)               # open hand drops it
         self.assertEqual(self.m.calls, ['down', 'up'])
+
+    def test_quick_fist_does_nothing(self):
+        self.c.step(fist(), 0.0)
+        self.c.step(hand(index=True), 0.05)
+        self.assertEqual(self.m.calls, [])
+
+    def test_drag_keeps_the_cursor_at_full_speed(self):
+        self.c.step(fist(), 0.0)
+        _, gain, g = self.c.step(fist(), 0.2)
+        self.assertEqual(g, 'DRAG')
+        self.assertEqual(gain, 1.0)
+
+    def test_losing_hand_releases_the_drag(self):
+        self.c.step(fist(), 0.0)
+        self.c.step(fist(), 0.2)
+        self.c.step(None, 0.3)
+        self.assertEqual(self.m.calls, ['down', 'up'])
+
+    def test_pinch_ends_a_drag_safely(self):
+        self.c.step(fist(), 0.0)
+        self.c.step(fist(), 0.2)                         # dragging
+        self.c.step(pinch_index(), 0.3)                  # pinch while holding the fist
+        self.assertEqual(self.m.calls, ['down', 'up'])
+
+    def test_curled_pinch_is_not_a_drag(self):
+        # Regression: a pinch with curled fingers was read as a fist and started a drag.
+        self.c.step(pinch_index(), 0.0)
+        for t in (0.1, 0.2, 0.3, 0.4):
+            self.c.step(pinch_index(), t)
+        self.assertNotIn('down', self.m.calls)
+
+    def test_pinch_release_with_curled_fingers_is_a_click(self):
+        # Regression: the click was lost because the fist check ran first.
+        self.c.step(pinch_index(), 0.0)
+        self.c.step(fist(), 0.1)
+        self.assertEqual(self.m.calls, ['left'])
 
 
 class PointingTests(unittest.TestCase):
-    def test_pointing_keeps_the_cursor_moving_when_middle_is_up(self):
-        # Regression: index+middle up used to freeze the cursor straight away.
-        m = FakeMouse()
-        c = d.Controller(m)
-        c.step(hand(index=True, middle=True), 0.0)
-        _, move, g = c.step(hand(index=True, middle=True), 0.05)
-        self.assertTrue(move)
+    def test_index_only_pointing_moves_at_full_speed(self):
+        c = d.Controller(FakeMouse())
+        _, gain, g = c.step(hand(index=True), 0.0)
+        self.assertEqual(gain, 1.0)
         self.assertEqual(g, 'CURSOR')
 
-    def test_index_only_pointing_moves_cursor(self):
-        m = FakeMouse()
-        c = d.Controller(m)
-        _, move, g = c.step(hand(index=True), 0.0)
-        self.assertTrue(move)
+    def test_index_and_middle_up_still_points_before_scroll_starts(self):
+        c = d.Controller(FakeMouse())
+        _, gain, g = c.step(hand(index=True, middle=True), 0.0)
+        self.assertEqual(gain, 1.0)
         self.assertEqual(g, 'CURSOR')
 
 
@@ -134,20 +180,18 @@ class ScrollTests(unittest.TestCase):
         self.c = d.Controller(self.m)
 
     def _start(self):
-        # Hold the pose long enough for scrolling to latch.
         self.c.step(hand(index=True, middle=True), 0.0)
         self.c.step(hand(index=True, middle=True), 0.2)
 
     def test_two_fingers_up_scrolls_up(self):
         self._start()
-        _, move, g = self.c.step(hand(index=True, middle=True, lift=0.1), 0.25)
+        _, gain, g = self.c.step(hand(index=True, middle=True, lift=0.1), 0.25)
         self.assertEqual(self.m.calls, [('scroll', 1)])
-        self.assertFalse(move)
         self.assertEqual(g, 'SCROLL')
+        self.assertEqual(gain, d.PINCH_CURSOR_GAIN)
 
     def test_two_fingers_down_scrolls_down(self):
-        # The synthetic wrist is fixed, so keep the downward move small enough that the
-        # fingers still count as extended (a real hand moves as a unit).
+        # The synthetic wrist is fixed, so keep the move small enough that fingers still count as extended.
         self._start()
         self.c.step(hand(index=True, middle=True, lift=-0.05), 0.25)
         self.assertEqual(self.m.calls, [('scroll', -1)])
@@ -158,69 +202,16 @@ class ScrollTests(unittest.TestCase):
         self.assertEqual(self.m.calls, [])
 
 
-class FistTests(unittest.TestCase):
-    def setUp(self):
-        self.m = FakeMouse()
-        self.c = d.Controller(self.m)
+class NoPauseTests(unittest.TestCase):
+    def test_no_pause_state_exists(self):
+        c = d.Controller(FakeMouse())
+        self.assertFalse(hasattr(c, 'paused'))
 
-    def test_fist_pauses_only_when_held(self):
-        self.c.step(hand(index=True), 0.0)
-        _, _, g = self.c.step(hand(), 0.1)        # fist starts, not held yet
-        self.assertFalse(self.c.paused)
-        self.assertEqual(g, 'FIST')
-        self.c.step(hand(), 0.8)                  # held 0.7 s
-        self.assertTrue(self.c.paused)
-        self.assertEqual(self.c.gesture, 'PAUSED')
-
-    def test_quick_fist_does_nothing(self):
-        self.c.step(hand(index=True), 0.0)
-        self.c.step(hand(), 0.1)
-        self.c.step(hand(index=True), 0.2)        # opened again before the hold time
-        self.assertFalse(self.c.paused)
-
-    def test_one_hold_toggles_once(self):
-        self.c.step(hand(index=True), 0.0)
-        self.c.step(hand(), 0.1)
-        self.c.step(hand(), 0.8)                  # paused
-        self.c.step(hand(), 1.2)                  # still held: no second toggle
-        self.assertTrue(self.c.paused)
-
-    def test_second_hold_resumes(self):
-        self.c.step(hand(index=True), 0.0)
-        self.c.step(hand(), 0.1)
-        self.c.step(hand(), 0.8)                  # paused
-        self.c.step(hand(index=True), 1.1)        # open
-        self.c.step(hand(), 1.2)
-        self.c.step(hand(), 1.9)                  # held again
-        self.assertFalse(self.c.paused)
-
-    def test_paused_ignores_pinch(self):
-        self.c.step(hand(index=True), 0.0)
-        self.c.step(hand(), 0.1)
-        self.c.step(hand(), 0.8)                  # paused
-        self.c.step(hand(pinch='index'), 1.0)
-        self.c.step(hand(index=True), 1.1)
-        self.assertEqual(self.m.calls, [])
-
-
-class PinchPoseTests(unittest.TestCase):
-    def test_pinch_with_curled_fingers_is_not_a_fist(self):
-        # Regression: a thumb-index pinch often has the other fingers curled, which used to pause.
-        m = FakeMouse()
-        c = d.Controller(m)
-        for i in range(30):                        # one second of holding the pinch
-            c.step(hand(pinch='index'), i * 0.03)
-        self.assertFalse(c.paused)
-        self.assertIn(c.gesture, ('LEFT CLICK', 'DRAG'))   # held long enough becomes a drag
-
-    def test_left_click_with_curled_fingers(self):
-        # Regression: the click was lost because the fist check ran first.
-        m = FakeMouse()
-        c = d.Controller(m)
-        c.step(hand(pinch='index'), 0.0)
-        c.step(hand(), 0.1)                        # release with curled fingers
-        self.assertEqual(m.calls, ['left'])
-        self.assertFalse(c.paused)
+    def test_fist_never_stops_the_cursor(self):
+        c = d.Controller(FakeMouse())
+        for t in (0.0, 0.5, 1.0, 2.0):
+            _, gain, _ = c.step(fist(), t)
+            self.assertEqual(gain, 1.0)
 
 
 class SmoothingTests(unittest.TestCase):
@@ -242,7 +233,7 @@ class SmoothingTests(unittest.TestCase):
     def test_one_euro_tracks_steady_motion(self):
         f = d.OneEuro()
         v = 0.0
-        for i in range(90):                    # hand moving steadily right
+        for i in range(90):
             v = f(i * 0.01, i / 30.0)
         self.assertAlmostEqual(v, 0.89, delta=0.05)
 
@@ -251,14 +242,14 @@ class CursorFollowerTests(unittest.TestCase):
     def test_converges_on_target(self):
         f = d.CursorFollower(0, 0)
         f.set_target(500, 300)
-        for _ in range(240):                      # 2 seconds at 120 Hz
+        for _ in range(240):
             f.update(1 / 120)
         self.assertLess(abs(f.x - 500), 2)
         self.assertLess(abs(f.y - 300), 2)
 
     def test_still_hand_does_not_drift(self):
         f = d.CursorFollower(100, 100)
-        f.set_target(100.4, 100.3)                # sub-pixel hand noise
+        f.set_target(100.4, 100.3)
         self.assertIsNone(f.update(1 / 120))
         self.assertEqual((f.x, f.y), (100.0, 100.0))
 
@@ -268,9 +259,20 @@ class CursorFollowerTests(unittest.TestCase):
         f.set_target(400, 400)
         self.assertIsNone(f.update(1 / 120))
         self.assertEqual((f.x, f.y), (0.0, 0.0))
-        f.active = True                           # resumes from where it was
+        f.active = True
         f.update(1 / 120)
         self.assertGreater(f.x, 0)
+
+    def test_low_gain_slows_but_does_not_stop(self):
+        full = d.CursorFollower(0, 0)
+        full.set_target(400, 0)
+        slow = d.CursorFollower(0, 0)
+        slow.set_target(400, 0)
+        slow.gain = d.PINCH_CURSOR_GAIN
+        full.update(1 / 120)
+        slow.update(1 / 120)
+        self.assertGreater(slow.x, 0)            # still moving
+        self.assertLess(slow.x, full.x)          # but more slowly
 
     def test_big_moves_are_faster_than_small_ones(self):
         small = d.CursorFollower(0, 0)
@@ -279,7 +281,7 @@ class CursorFollowerTests(unittest.TestCase):
         big.set_target(400, 0)
         small.update(1 / 120)
         big.update(1 / 120)
-        self.assertGreater(big.x / 400, small.x / 10)   # fraction of the way covered
+        self.assertGreater(big.x / 400, small.x / 10)
 
     def test_returns_integer_position_on_change(self):
         f = d.CursorFollower(0, 0)
@@ -294,7 +296,7 @@ class BoxTests(unittest.TestCase):
         x0, x1, y0, y1 = d.ACTIVE_BOX
         self.assertEqual(d.box_coords(x0, y0), (0.0, 0.0))
         self.assertEqual(d.box_coords(x1, y1), (1.0, 1.0))
-        self.assertEqual(d.box_coords(0.0, 1.0), (0.0, 1.0))   # outside is clamped
+        self.assertEqual(d.box_coords(0.0, 1.0), (0.0, 1.0))
 
 
 if __name__ == '__main__':

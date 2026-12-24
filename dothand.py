@@ -39,8 +39,10 @@ SMOOTH_BETA = 1.0
 # Pinch distances are relative to hand size, so they hold at any distance from the camera.
 PINCH_ON = 0.30                      # closer than this = pinched
 PINCH_OFF = 0.45                     # further than this = released (the gap stops flicker)
-HOLD_SEC = 0.30                      # pinch held longer than this = drag instead of click
-CLICK_COOLDOWN = 0.35                # seconds between clicks, so one pinch never fires twice
+
+# Clicks. Two quick pinches give a double-click: the system counts two close clicks as one.
+CLICK_COOLDOWN = 0.12                # short gap, so a bounce never fires twice
+CLICK_MAX_SEC = 0.40                 # a pinch held longer than this does nothing
 
 # Scroll: index and middle up, then move the hand up/down
 SCROLL_ENTER_SEC = 0.15              # pose must be held this long before scrolling starts
@@ -48,9 +50,11 @@ SCROLL_DEADZONE = 0.015              # hand movement (fraction of frame height) 
 SCROLL_GAIN = 12.0                   # scroll units per unit of movement
 SCROLL_INVERT = False                # True = hand up scrolls down
 
-# Closed fist = pause / resume. Hold it deliberately; a quick curl does nothing.
-FIST_HOLD_SEC = 0.6                  # fist must be held this long to toggle pause
-FIST_COOLDOWN = 1.0                  # seconds between toggles
+# Closed fist = drag: hold the fist and move; open your hand to drop.
+DRAG_START_SEC = 0.12                # fist held this long starts a drag (ignores quick curls)
+
+# While pinching or scrolling the cursor slows to this fraction instead of stopping dead.
+PINCH_CURSOR_GAIN = 0.15
 
 # MediaPipe
 DETECT_CONFIDENCE = 0.6
@@ -156,10 +160,7 @@ class Controller:
         self.press_t = 0.0
         self.last_click = -1e9
         self.last_right = -1e9
-        self.last_fist_t = -1e9
         self.fist_since = None
-        self.fist_done = False
-        self.paused = False
         self.scroll_since = None
         self.scroll_y = None
         self.scroll_acc = 0.0
@@ -176,92 +177,71 @@ class Controller:
         self.scroll_acc = 0.0
 
     def release_all(self):
-        """Never leave a button held down when the hand disappears, pauses, or the app quits."""
+        """Never leave a button held down when the hand disappears or the app quits."""
         self._end_drag()
         self.index.on = False
         self.middle.on = False
+        self.fist_since = None
         self._leave_scroll()
-
-    def _update_fist(self, fist, now):
-        """A fist toggles pause only after it has been held for FIST_HOLD_SEC."""
-        if not fist:
-            self.fist_since = None
-            self.fist_done = False
-            return
-        if self.fist_since is None:
-            self.fist_since = now
-        if (not self.fist_done
-                and now - self.fist_since >= FIST_HOLD_SEC
-                and now - self.last_fist_t >= FIST_COOLDOWN):
-            self.paused = not self.paused
-            self.last_fist_t = now
-            self.fist_done = True
 
     def step(self, lm, now):
         """
         Feed one frame of landmarks (or None).
-        Returns (point, move, gesture): point is the index tip (0..1, mirrored frame),
-        move says whether the cursor should follow it this frame, gesture is the label to show.
+        Returns (point, cursor_gain, gesture):
+          point       the index tip, 0..1 in the mirrored frame
+          cursor_gain 1.0 = normal speed; PINCH_CURSOR_GAIN = slowed while clicking or scrolling
+          gesture     the label to show
         """
         if lm is None:
             self.release_all()
-            self.fist_since = None
-            self.fist_done = False
             self.gesture = 'NO HAND'
-            return None, False, self.gesture
+            return None, 0.0, self.gesture
 
         pose = read_pose(lm)
         point = (lm[8].x, lm[8].y)
 
-        # 1. Pinch states. A pinch is never a fist, even when the other fingers are curled.
+        # 1. Pinch states
         index_press, index_release = self.index.update(pinch_ratio(lm, 4, 8))
         middle_press, _ = self.middle.update(pinch_ratio(lm, 4, 12))
         pinching = self.index.on or self.middle.on
 
-        # 2. Fist: all fingers curled and not pinching, held long enough, toggles pause.
-        fist = not pinching and not any(pose.values())
-        self._update_fist(fist, now)
-
-        if self.paused:
-            self.release_all()
-            self.gesture = 'PAUSED'
-            return point, False, self.gesture
-
-        # 3. Click events run before anything else, so a release is never lost.
+        # 2. Clicks
+        if index_press:
+            self.press_t = now
         if middle_press and not self.index.on and now - self.last_right >= CLICK_COOLDOWN:
             self.m.right_click()
             self.last_right = now
-        if index_press:
-            self.press_t = now
-        if self.index.on and not self.dragging and now - self.press_t >= HOLD_SEC:
-            self.m.drag_start()
-            self.dragging = True
-        if index_release:
-            if self.dragging:
-                self._end_drag()
-            elif now - self.last_click >= CLICK_COOLDOWN:
-                self.m.left_click()
-                self.last_click = now
+        if (index_release
+                and now - self.press_t <= CLICK_MAX_SEC
+                and now - self.last_click >= CLICK_COOLDOWN):
+            self.m.left_click()
+            self.last_click = now
+
+        # 3. Fist = drag. Starts after a short hold, ends the moment the fist opens.
+        fist = not pinching and not any(pose.values())
+        if fist:
+            if self.fist_since is None:
+                self.fist_since = now
+            if not self.dragging and now - self.fist_since >= DRAG_START_SEC:
+                self.m.drag_start()
+                self.dragging = True
+        else:
+            self.fist_since = None
+            self._end_drag()
 
         if pinching:
             self._leave_scroll()
-            if self.dragging:
-                self.gesture = 'DRAG'
-            elif self.index.on:
-                self.gesture = 'LEFT CLICK'
-            else:
-                self.gesture = 'RIGHT CLICK'
-            # The cursor freezes during a quick pinch so the click lands where you aimed.
-            return point, (self.dragging or not self.index.on), self.gesture
-
+            self.gesture = 'LEFT CLICK' if self.index.on else 'RIGHT CLICK'
+            return point, PINCH_CURSOR_GAIN, self.gesture
+        if self.dragging:
+            self.gesture = 'DRAG'
+            return point, 1.0, self.gesture
         if fist:
-            # Holding a fist freezes the cursor while the pause timer runs.
-            self._leave_scroll()
             self.gesture = 'FIST'
-            return point, False, self.gesture
+            return point, 1.0, self.gesture
 
         # 4. Scroll: index and middle up, ring and pinky down. Held briefly before it starts,
-        #    so ordinary pointing never freezes the cursor by accident.
+        #    so ordinary pointing doesn't slow the cursor by accident.
         scroll_pose = pose['index'] and pose['middle'] and not pose['ring'] and not pose['pinky']
         if scroll_pose:
             if self.scroll_since is None:
@@ -279,13 +259,13 @@ class Controller:
                         self.m.scroll(n)
                         self.scroll_acc = 0.0
                 self.gesture = 'SCROLL'
-                return point, False, self.gesture
+                return point, PINCH_CURSOR_GAIN, self.gesture
         else:
             self._leave_scroll()
 
-        # 5. Pointing: the cursor follows the index tip.
+        # 5. Pointing: the cursor follows the index tip at full speed.
         self.gesture = 'CURSOR'
-        return point, True, self.gesture
+        return point, 1.0, self.gesture
 
 
 class Mouse:
@@ -335,6 +315,7 @@ class CursorFollower:
         self.x, self.y = float(x), float(y)
         self.tx, self.ty = self.x, self.y
         self.active = True
+        self.gain = 1.0                       # 1.0 normal; small values slow the cursor down
 
     def set_target(self, tx, ty):
         self.tx, self.ty = float(tx), float(ty)
@@ -348,7 +329,7 @@ class CursorFollower:
         if dist < CURSOR_DEADZONE_PX:
             return None
         rate = FOLLOW_SLOW + (FOLLOW_FAST - FOLLOW_SLOW) * min(1.0, dist / SNAP_PX)
-        a = 1.0 - math.exp(-rate * dt)
+        a = 1.0 - math.exp(-rate * self.gain * dt)
         old = (round(self.x), round(self.y))
         self.x += dx * a
         self.y += dy * a
@@ -465,7 +446,7 @@ WINDOW = 'DOTHAND'
 WHITE_BGR = (255, 255, 255)
 RED_BGR = (33, 25, 215)          # #d71921 in BGR
 DIM_BGR = (115, 115, 115)
-RED_STATES = {'LEFT CLICK', 'DRAG', 'RIGHT CLICK', 'PAUSED'}   # red only for live state
+RED_STATES = {'LEFT CLICK', 'DRAG', 'RIGHT CLICK'}   # red only for live state
 
 
 def dot_text(cv2, img, text, x, y, pitch, color):
@@ -576,11 +557,12 @@ def main():
                 lm = found
                 last_hand = t0
                 missing_since = None
-                point, move, gesture = ctrl.step(lm, t0)
+                point, gain, gesture = ctrl.step(lm, t0)
                 nx, ny = box_coords(*point)
                 sx, sy = fx(nx, t0), fy(ny, t0)  # filter every frame
                 follower.set_target(sx * (sw - 1), sy * (sh - 1))
-                follower.active = move           # the cursor pauses during pinches and scrolls
+                follower.gain = gain             # slows during pinches and scrolls, never stops
+                follower.active = True
             else:
                 lm = None
                 if missing_since is None:
